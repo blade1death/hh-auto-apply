@@ -1,0 +1,21 @@
+{
+  "workers": 2,
+  "log_file": "log.txt",
+  "defaults": {
+    "letter_file": "letter.txt",
+    "force_letter": false,
+    "max_responses": null,
+    "min_delay": 30,
+    "max_delay": 60
+  },
+  "accounts": [
+    {
+      "id": "account-1",
+      "search_url": "https://hh.ru/search/vacancy?text=FILTER_FOR_ACCOUNT_1"
+    },
+    {
+      "id": "account-2",
+      "search_url": "https://hh.ru/search/vacancy?text=FILTER_FOR_ACCOUNT_2"
+    }
+  ]
+}

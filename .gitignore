@@ -1,6 +1,10 @@
 /.venv
 /.env
 /cookies.txt
+/accounts.json
+/accounts/
+/.browser-profile/
+/captcha-required.json
 /search.html
 /applications.db
 /log.txt*
