@@ -1,5 +1,6 @@
 pub mod health;
 pub mod hh;
+pub mod llm;
 
 use axum::Router;
 use axum::routing::{get, post, put};
@@ -23,4 +24,7 @@ pub fn router() -> Router<AppState> {
         .route("/hh/accounts/{id}/sync-resumes", post(hh::sync_resumes))
         .route("/hh/collect", post(hh::collect_hh_vacancies))
         .route("/vacancies", get(hh::list_vacancies))
+        .route("/llm/settings", get(llm::get_settings).put(llm::update_settings))
+        .route("/llm/bridge/health", get(llm::bridge_health))
+        .route("/llm/test", post(llm::test_llm))
 }

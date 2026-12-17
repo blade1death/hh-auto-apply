@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod api;
 pub mod applier;
 pub mod collectors;
@@ -39,6 +40,9 @@ async fn root_placeholder() -> Json<RootPlaceholder> {
             "/api/hh/accounts",
             "/api/hh/collect",
             "/api/vacancies",
+            "/api/llm/settings",
+            "/api/llm/bridge/health",
+            "/api/llm/test",
         ],
     })
 }
@@ -181,5 +185,74 @@ mod tests {
         assert_eq!(body["status"], "error");
         assert_eq!(body["db"], "disconnected");
         assert_eq!(body["pg_trgm"], false);
+    }
+
+    #[tokio::test]
+    async fn api_llm_bridge_health_reports_ok_against_mock_bridge() {
+        let mock_bridge = Router::new().route(
+            "/health",
+            get(|| async {
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "defaultCli": "agy",
+                    "availableClis": { "agy": true, "claude": false }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_bridge).await.unwrap();
+        });
+
+        let cfg = Config {
+            database_url: "postgres://career:career@127.0.0.1:1/career_hub".to_string(),
+            app_host: "127.0.0.1".to_string(),
+            app_port: 8080,
+            worker_url: "http://career-ops-worker:3100".to_string(),
+            agy_bridge_url: format!("http://{addr}"),
+            agy_bridge_token: None,
+            static_dir: None,
+        };
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy(&cfg.database_url)
+            .unwrap();
+        let app = build_router(AppState::new(pool, cfg));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/llm/bridge/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["reachable"], true);
+        assert_eq!(body["available_clis"]["agy"], true);
+    }
+
+    #[tokio::test]
+    async fn api_llm_test_rejects_unknown_provider() {
+        let app = build_router(test_state());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/llm/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"provider":"nonexistent"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
