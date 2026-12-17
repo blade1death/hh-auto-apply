@@ -10,6 +10,8 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
+    networks:
+      - career-hub-net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-career_hub} -d ${POSTGRES_DB:-career_hub}"]
       interval: 5s
@@ -37,7 +39,12 @@ services:
       WORKER_URL: ${WORKER_URL:-http://career-ops-worker:3100}
       AGY_BRIDGE_URL: ${AGY_BRIDGE_URL:-http://host.docker.internal:8099}
       AGY_BRIDGE_TOKEN: ${AGY_BRIDGE_TOKEN:-}
+      HH_API_BASE_URL: ${HH_API_BASE_URL:-https://api.hh.ru}
+      HH_API_USER_AGENT: ${HH_API_USER_AGENT:-}
+      HH_API_TOKEN: ${HH_API_TOKEN:-}
       STATIC_DIR: ${STATIC_DIR:-}
+    networks:
+      - career-hub-net
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/health || exit 1"]
       interval: 10s
@@ -45,16 +52,31 @@ services:
       retries: 5
       start_period: 10s
 
-  # Placeholder for Phase 1 / Issue #4 (Node + Playwright worker):
-  # Uncomment and wire once worker/ is merged.
-  # career-ops-worker:
-  #   build:
-  #     context: ./worker
-  #     dockerfile: Dockerfile
-  #   profiles: ["worker"]
-  #   restart: unless-stopped
-  #   ports:
-  #     - "127.0.0.1:${WORKER_PORT:-3100}:3100"
+  career-ops-worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    expose:
+      - "3100"
+    ports:
+      - "127.0.0.1:${NOVNC_PORT:-6080}:6080"
+    environment:
+      WORKER_PORT: "3100"
+      NOVNC_PORT: "6080"
+      PROFILES_DIR: /data/profiles
+      PDF_OUTPUT_DIR: /data/pdfs
+    volumes:
+      - worker_profiles:/data/profiles
+      - worker_pdfs:/data/pdfs
+    networks:
+      - career-hub-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3100/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   # Legacy Python + Ofelia services (opt-in via: docker compose --profile legacy up -d)
   hh-app:
@@ -86,3 +108,9 @@ services:
 
 volumes:
   pg_data:
+  worker_profiles:
+  worker_pdfs:
+
+networks:
+  career-hub-net:
+    driver: bridge

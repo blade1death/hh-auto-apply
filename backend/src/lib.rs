@@ -1,4 +1,6 @@
 pub mod api;
+pub mod applier;
+pub mod collectors;
 pub mod config;
 pub mod events;
 pub mod state;
@@ -30,7 +32,14 @@ async fn root_placeholder() -> Json<RootPlaceholder> {
         version: SERVICE_VERSION,
         status: "ok",
         message: "Career Hub API is running. Mount STATIC_DIR to serve the web UI.",
-        endpoints: &["/api/health", "/api/health/db", "/api/events"],
+        endpoints: &[
+            "/api/health",
+            "/api/health/db",
+            "/api/events",
+            "/api/hh/accounts",
+            "/api/hh/collect",
+            "/api/vacancies",
+        ],
     })
 }
 
