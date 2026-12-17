@@ -1,5 +1,7 @@
 pub mod ai;
 pub mod api;
+pub mod applier;
+pub mod collectors;
 pub mod config;
 pub mod events;
 pub mod state;
@@ -35,6 +37,9 @@ async fn root_placeholder() -> Json<RootPlaceholder> {
             "/api/health",
             "/api/health/db",
             "/api/events",
+            "/api/hh/accounts",
+            "/api/hh/collect",
+            "/api/vacancies",
             "/api/llm/settings",
             "/api/llm/bridge/health",
             "/api/llm/test",

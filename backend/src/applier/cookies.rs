@@ -1,0 +1,538 @@
+use chrono::Utc;
+use reqwest::header::{HeaderMap, SET_COOKIE};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+
+const HTTP_ONLY_PREFIX: &str = "#HttpOnly_";
+const HH_SESSION_COOKIE_NAMES: &[&str] = &["hhtoken", "_xsrf", "hhuid", "crypted_id", "hhul"];
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CookieError {
+    #[error("Cookies text is empty")]
+    Empty,
+    #[error("Malformed Netscape cookie line {line}: expected 7 tab-separated fields")]
+    MalformedLine { line: usize },
+    #[error("Invalid boolean flag '{value}' on line {line} for field '{field}'")]
+    InvalidBool {
+        line: usize,
+        field: &'static str,
+        value: String,
+    },
+    #[error("Invalid expires timestamp '{value}' on line {line}")]
+    InvalidExpires { line: usize, value: String },
+    #[error("Empty cookie domain or name on line {line}")]
+    MissingRequiredField { line: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetscapeCookie {
+    pub domain: String,
+    pub include_subdomains: bool,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    /// Unix epoch seconds; `None` represents a session cookie (serialized as `0`).
+    pub expires: Option<i64>,
+    pub name: String,
+    pub value: String,
+}
+
+impl NetscapeCookie {
+    pub fn to_netscape_line(&self) -> String {
+        let prefix = if self.http_only { HTTP_ONLY_PREFIX } else { "" };
+        let flag = if self.include_subdomains { "TRUE" } else { "FALSE" };
+        let secure = if self.secure { "TRUE" } else { "FALSE" };
+        let expires = self.expires.unwrap_or(0);
+        let path = if self.path.is_empty() {
+            "/"
+        } else {
+            &self.path
+        };
+        format!(
+            "{prefix}{}\t{flag}\t{path}\t{secure}\t{expires}\t{}\t{}",
+            self.domain, self.name, self.value
+        )
+    }
+
+    pub fn is_expired_at(&self, now_unix: i64) -> bool {
+        matches!(self.expires, Some(exp) if exp > 0 && exp <= now_unix)
+    }
+
+    pub fn matches_url(&self, url: &Url, now_unix: Option<i64>) -> bool {
+        if let Some(now) = now_unix {
+            if self.is_expired_at(now) {
+                return false;
+            }
+        }
+
+        if self.secure && !url.scheme().eq_ignore_ascii_case("https") {
+            return false;
+        }
+
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if !domain_matches(host, &self.domain, self.include_subdomains) {
+            return false;
+        }
+
+        path_matches(url.path(), &self.path)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookieJar {
+    cookies: Vec<NetscapeCookie>,
+}
+
+impl CookieJar {
+    pub fn new(cookies: Vec<NetscapeCookie>) -> Self {
+        Self { cookies }
+    }
+
+    /// Parses Netscape `cookies.txt` text (including `#HttpOnly_` prefixed entries).
+    pub fn parse(text: &str) -> Result<Self, CookieError> {
+        let mut cookies = Vec::new();
+
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let (http_only, body) = if let Some(rest) = line.strip_prefix(HTTP_ONLY_PREFIX) {
+                (true, rest)
+            } else if trimmed.starts_with('#') {
+                continue;
+            } else {
+                (false, line)
+            };
+
+            let parts: Vec<&str> = body.splitn(7, '\t').collect();
+            if parts.len() != 7 {
+                return Err(CookieError::MalformedLine { line: line_no });
+            }
+
+            let domain = parts[0].trim().to_string();
+            let include_subdomains = parse_bool(parts[1], line_no, "include_subdomains")?;
+            let path = {
+                let p = parts[2].trim();
+                if p.is_empty() {
+                    "/".to_string()
+                } else {
+                    p.to_string()
+                }
+            };
+            let secure = parse_bool(parts[3], line_no, "secure")?;
+            let expires = parse_expires(parts[4], line_no)?;
+            let name = parts[5].trim().to_string();
+            let value = parts[6].to_string();
+
+            if domain.is_empty() || name.is_empty() {
+                return Err(CookieError::MissingRequiredField { line: line_no });
+            }
+
+            cookies.push(NetscapeCookie {
+                domain,
+                include_subdomains,
+                path,
+                secure,
+                http_only,
+                expires,
+                name,
+                value,
+            });
+        }
+
+        Ok(Self { cookies })
+    }
+
+    pub fn to_netscape_string(&self) -> String {
+        let mut out = String::from(
+            "# Netscape HTTP Cookie File\n# https://curl.se/docs/http-cookies.html\n# This file was generated by Career Hub\n\n",
+        );
+        for cookie in &self.cookies {
+            out.push_str(&cookie.to_netscape_line());
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn cookies(&self) -> &[NetscapeCookie] {
+        &self.cookies
+    }
+
+    pub fn len(&self) -> usize {
+        self.cookies.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cookies.is_empty()
+    }
+
+    /// Extracts `_xsrf` cookie value, preferring hh.ru domains when multiple exist.
+    pub fn xsrf_token(&self) -> Option<&str> {
+        self.cookies
+            .iter()
+            .filter(|c| c.name == "_xsrf" && !c.value.is_empty())
+            .find(|c| {
+                let d = c.domain.trim_start_matches('.').to_ascii_lowercase();
+                d == "hh.ru" || d.ends_with(".hh.ru")
+            })
+            .or_else(|| {
+                self.cookies
+                    .iter()
+                    .find(|c| c.name == "_xsrf" && !c.value.is_empty())
+            })
+            .map(|c| c.value.as_str())
+    }
+
+    /// Returns `true` if at least one recognized HeadHunter session cookie is present.
+    pub fn has_hh_session(&self) -> bool {
+        self.cookies.iter().any(|c| {
+            !c.value.is_empty()
+                && HH_SESSION_COOKIE_NAMES
+                    .iter()
+                    .any(|expected| c.name.eq_ignore_ascii_case(expected))
+        })
+    }
+
+    /// Builds an HTTP `Cookie` header string matching `url` (domain, path, secure, non-expired).
+    pub fn cookie_header_for(&self, url: &Url) -> Option<String> {
+        self.cookie_header_for_at(url, Some(Utc::now().timestamp()))
+    }
+
+    /// Deterministic variant of `cookie_header_for` with explicit Unix timestamp (or `None` to ignore expiry).
+    pub fn cookie_header_for_at(&self, url: &Url, now_unix: Option<i64>) -> Option<String> {
+        let mut matched: Vec<&NetscapeCookie> = self
+            .cookies
+            .iter()
+            .filter(|c| c.matches_url(url, now_unix))
+            .collect();
+
+        if matched.is_empty() {
+            return None;
+        }
+
+        // RFC 6265: longer paths take precedence.
+        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+
+        let header = matched
+            .into_iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        Some(header)
+    }
+
+    /// Populates a `reqwest::cookie::Jar` with all cookies in this Netscape jar.
+    pub fn to_reqwest_jar(&self) -> reqwest::cookie::Jar {
+        let jar = reqwest::cookie::Jar::default();
+        for c in &self.cookies {
+            let host = c.domain.trim_start_matches('.');
+            if host.is_empty() {
+                continue;
+            }
+            let scheme = if c.secure { "https" } else { "http" };
+            if let Ok(url) = Url::parse(&format!("{scheme}://{host}{}", c.path)) {
+                let mut set_cookie = format!("{}={}; Path={}", c.name, c.value, c.path);
+                if c.include_subdomains || c.domain.starts_with('.') {
+                    set_cookie.push_str(&format!("; Domain={}", c.domain));
+                }
+                if c.secure {
+                    set_cookie.push_str("; Secure");
+                }
+                if c.http_only {
+                    set_cookie.push_str("; HttpOnly");
+                }
+                jar.add_cookie_str(&set_cookie, &url);
+            }
+        }
+        jar
+    }
+
+    /// Updates this jar from `Set-Cookie` response headers.
+    pub fn merge_response_headers(&mut self, url: &Url, headers: &HeaderMap) {
+        for value in headers.get_all(SET_COOKIE) {
+            if let Ok(raw) = value.to_str() {
+                self.apply_set_cookie(url, raw);
+            }
+        }
+    }
+
+    pub fn apply_set_cookie(&mut self, url: &Url, header_value: &str) {
+        let mut parts = header_value.split(';');
+        let Some(name_value) = parts.next() else {
+            return;
+        };
+        let Some((name, value)) = name_value.split_once('=') else {
+            return;
+        };
+        let name = name.trim().to_string();
+        let value = value.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+
+        let Some(default_host) = url.host_str() else {
+            return;
+        };
+
+        let mut domain = default_host.to_string();
+        let mut include_subdomains = false;
+        let mut path = default_cookie_path(url.path());
+        let mut secure = false;
+        let mut http_only = false;
+        let mut expires: Option<i64> = None;
+        let mut max_age: Option<i64> = None;
+
+        for attr in parts {
+            let attr = attr.trim();
+            if attr.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = attr.split_once('=') {
+                let k_lower = k.trim().to_ascii_lowercase();
+                let v = v.trim();
+                match k_lower.as_str() {
+                    "domain" if !v.is_empty() => {
+                        let normalized = if v.starts_with('.') {
+                            v.to_string()
+                        } else {
+                            format!(".{v}")
+                        };
+                        if domain_matches(default_host, &normalized, true) {
+                            domain = normalized;
+                            include_subdomains = true;
+                        }
+                    }
+                    "path" if v.starts_with('/') => {
+                        path = v.to_string();
+                    }
+                    "max-age" => {
+                        if let Ok(secs) = v.parse::<i64>() {
+                            max_age = Some(secs);
+                        }
+                    }
+                    "expires" => {
+                        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(v) {
+                            expires = Some(dt.timestamp());
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match attr.to_ascii_lowercase().as_str() {
+                    "secure" => secure = true,
+                    "httponly" => http_only = true,
+                    _ => {}
+                }
+            }
+        }
+
+        let now = Utc::now().timestamp();
+        let effective_expires = if let Some(ma) = max_age {
+            if ma <= 0 { Some(1) } else { Some(now + ma) }
+        } else {
+            expires
+        };
+
+        // Remove any existing cookie with the same (normalized domain, path, name)
+        self.cookies.retain(|c| {
+            !(c.name == name
+                && c.path == path
+                && c.domain.eq_ignore_ascii_case(&domain))
+        });
+
+        // If cookie is being deleted (expired immediately), don't re-add it.
+        if matches!(effective_expires, Some(ts) if ts > 0 && ts <= now) {
+            return;
+        }
+
+        self.cookies.push(NetscapeCookie {
+            domain,
+            include_subdomains,
+            path,
+            secure,
+            http_only,
+            expires: effective_expires,
+            name,
+            value,
+        });
+    }
+}
+
+fn parse_bool(raw: &str, line: usize, field: &'static str) -> Result<bool, CookieError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "TRUE" => Ok(true),
+        "FALSE" => Ok(false),
+        other => Err(CookieError::InvalidBool {
+            line,
+            field,
+            value: other.to_string(),
+        }),
+    }
+}
+
+fn parse_expires(raw: &str, line: usize) -> Result<Option<i64>, CookieError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<i64>()
+        .map_err(|_| CookieError::InvalidExpires {
+            line,
+            value: trimmed.to_string(),
+        })?;
+    if val <= 0 { Ok(None) } else { Ok(Some(val)) }
+}
+
+fn domain_matches(host: &str, cookie_domain: &str, include_subdomains: bool) -> bool {
+    let host = host.to_ascii_lowercase();
+    let domain_raw = cookie_domain.to_ascii_lowercase();
+    let domain = domain_raw.trim_start_matches('.');
+    if domain.is_empty() {
+        return false;
+    }
+
+    if host == domain {
+        return true;
+    }
+
+    if include_subdomains || domain_raw.starts_with('.') {
+        host.ends_with(&format!(".{domain}"))
+    } else {
+        false
+    }
+}
+
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    let req = if request_path.is_empty() {
+        "/"
+    } else {
+        request_path
+    };
+    let cpath = if cookie_path.is_empty() {
+        "/"
+    } else {
+        cookie_path
+    };
+
+    if req == cpath || cpath == "/" {
+        return true;
+    }
+
+    if let Some(rest) = req.strip_prefix(cpath) {
+        cpath.ends_with('/') || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+
+fn default_cookie_path(request_path: &str) -> String {
+    if !request_path.starts_with('/') || request_path == "/" {
+        return "/".to_string();
+    }
+    match request_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => request_path[..idx].to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_NETSCAPE: &str = "\
+# Netscape HTTP Cookie File
+# https://curl.se/docs/http-cookies.html
+
+#HttpOnly_.hh.ru\tTRUE\t/\tTRUE\t2147483647\thhtoken\tsecret-hh-token
+.hh.ru\tTRUE\t/\tFALSE\t0\t_xsrf\txsrf-abc-123
+hh.ru\tFALSE\t/applicant\tTRUE\t2147483647\tapp_pref\tcompact
+.other.com\tTRUE\t/\tFALSE\t0\tother\tignored
+";
+
+    #[test]
+    fn parses_netscape_cookies_including_httponly_and_session() {
+        let jar = CookieJar::parse(SAMPLE_NETSCAPE).expect("valid cookies.txt");
+        assert_eq!(jar.len(), 4);
+        assert!(jar.has_hh_session());
+        assert_eq!(jar.xsrf_token(), Some("xsrf-abc-123"));
+
+        let hhtoken = &jar.cookies()[0];
+        assert_eq!(hhtoken.domain, ".hh.ru");
+        assert!(hhtoken.http_only);
+        assert!(hhtoken.secure);
+        assert!(hhtoken.include_subdomains);
+        assert_eq!(hhtoken.expires, Some(2147483647));
+        assert_eq!(hhtoken.name, "hhtoken");
+        assert_eq!(hhtoken.value, "secret-hh-token");
+
+        let xsrf = &jar.cookies()[1];
+        assert!(!xsrf.http_only);
+        assert!(!xsrf.secure);
+        assert_eq!(xsrf.expires, None);
+    }
+
+    #[test]
+    fn round_trips_netscape_serialization() {
+        let jar = CookieJar::parse(SAMPLE_NETSCAPE).unwrap();
+        let serialized = jar.to_netscape_string();
+        assert!(serialized.contains("#HttpOnly_.hh.ru\tTRUE\t/\tTRUE\t2147483647\thhtoken\tsecret-hh-token"));
+        assert!(serialized.contains(".hh.ru\tTRUE\t/\tFALSE\t0\t_xsrf\txsrf-abc-123"));
+
+        let reparsed = CookieJar::parse(&serialized).unwrap();
+        assert_eq!(jar, reparsed);
+    }
+
+    #[test]
+    fn builds_matching_cookie_header_for_url() {
+        let jar = CookieJar::parse(SAMPLE_NETSCAPE).unwrap();
+
+        let applicant_https = Url::parse("https://hh.ru/applicant/resumes").unwrap();
+        let header = jar
+            .cookie_header_for_at(&applicant_https, Some(1_700_000_000))
+            .unwrap();
+        // More specific path (/applicant) should be first
+        assert!(header.starts_with("app_pref=compact; "));
+        assert!(header.contains("hhtoken=secret-hh-token"));
+        assert!(header.contains("_xsrf=xsrf-abc-123"));
+        assert!(!header.contains("other=ignored"));
+
+        // Subdomain match should include `.hh.ru` cookies but NOT host-only `hh.ru`
+        let sub_https = Url::parse("https://spb.hh.ru/applicant/resumes").unwrap();
+        let sub_header = jar
+            .cookie_header_for_at(&sub_https, Some(1_700_000_000))
+            .unwrap();
+        assert!(sub_header.contains("hhtoken=secret-hh-token"));
+        assert!(sub_header.contains("_xsrf=xsrf-abc-123"));
+        assert!(!sub_header.contains("app_pref=compact"));
+
+        // Plain HTTP should exclude `secure=TRUE` cookies
+        let plain_http = Url::parse("http://hh.ru/applicant/resumes").unwrap();
+        let http_header = jar
+            .cookie_header_for_at(&plain_http, Some(1_700_000_000))
+            .unwrap();
+        assert_eq!(http_header, "_xsrf=xsrf-abc-123");
+    }
+
+    #[test]
+    fn rejects_malformed_lines() {
+        let err = CookieJar::parse("not\tenough\tfields").unwrap_err();
+        assert_eq!(err, CookieError::MalformedLine { line: 1 });
+    }
+
+    #[test]
+    fn updates_cookies_from_set_cookie_header() {
+        let mut jar = CookieJar::parse(SAMPLE_NETSCAPE).unwrap();
+        let url = Url::parse("https://hh.ru/applicant/resumes").unwrap();
+        jar.apply_set_cookie(&url, "_xsrf=rotated-token; Domain=.hh.ru; Path=/; HttpOnly");
+        assert_eq!(jar.xsrf_token(), Some("rotated-token"));
+    }
+}
