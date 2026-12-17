@@ -1,5 +1,7 @@
 /.venv
 /.env
+*.env
+!.env.example
 /cookies.txt
 /accounts.json
 /accounts/
@@ -8,3 +10,12 @@
 /search.html
 /applications.db
 /log.txt*
+
+# Platform build & runtime artifacts
+backend/target/
+frontend/node_modules/
+frontend/dist/
+worker/node_modules/
+worker/career-ops/
+profile/
+data/pdfs/

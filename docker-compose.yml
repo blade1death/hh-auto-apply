@@ -1,11 +1,69 @@
 services:
-  # Основной контейнер с приложением
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-career_hub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-career_hub}
+      POSTGRES_DB: ${POSTGRES_DB:-career_hub}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-career_hub} -d ${POSTGRES_DB:-career_hub}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  app:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-career_hub}:${POSTGRES_PASSWORD:-career_hub}@postgres:5432/${POSTGRES_DB:-career_hub}
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8080"
+      RUST_LOG: ${RUST_LOG:-career_hub_backend=info,tower_http=info}
+      WORKER_URL: ${WORKER_URL:-http://career-ops-worker:3100}
+      AGY_BRIDGE_URL: ${AGY_BRIDGE_URL:-http://host.docker.internal:8099}
+      AGY_BRIDGE_TOKEN: ${AGY_BRIDGE_TOKEN:-}
+      STATIC_DIR: ${STATIC_DIR:-}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Placeholder for Phase 1 / Issue #4 (Node + Playwright worker):
+  # Uncomment and wire once worker/ is merged.
+  # career-ops-worker:
+  #   build:
+  #     context: ./worker
+  #     dockerfile: Dockerfile
+  #   profiles: ["worker"]
+  #   restart: unless-stopped
+  #   ports:
+  #     - "127.0.0.1:${WORKER_PORT:-3100}:3100"
+
+  # Legacy Python + Ofelia services (opt-in via: docker compose --profile legacy up -d)
   hh-app:
     build: .
-    container_name: hh-app
-    # Оставляем контейнер запущенным, чтобы Ofelia могла заходить в него по расписанию
+    profiles: ["legacy"]
     command: tail -f /dev/null
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
       PYTHONUNBUFFERED: 1
     volumes:
@@ -14,20 +72,17 @@ services:
       ofelia.enabled: "true"
       ofelia.job-exec.hh-apply.run-on-startup: "true"
       ofelia.job-exec.hh-apply.schedule: ${OFELIA_SCHEDULE:-@every 4h}
-      # В фоне CAPTCHA только ставит конкретный аккаунт на паузу. Решается
-      # локально командой --solve-captcha, без повторного экспорта cookies.
       ofelia.job-exec.hh-apply.command: "python main.py --config ${HH_CONFIG:-accounts.json} --non-interactive -v"
 
-  # Планировщик Ofelia
   scheduler:
     image: mcuadros/ofelia:latest
-    container_name: hh-scheduler
+    profiles: ["legacy"]
     depends_on:
       - hh-app
     command: daemon --docker
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      #- ./logs:/logs
     restart: unless-stopped
-    # labels:
-    #   ofelia.save-folder: "/logs"
+
+volumes:
+  pg_data:
